@@ -69,6 +69,7 @@ v15 修复记录：
 - 修复4: 修正 DK 打印文本为 λ_H/λ_L = 1/DK
 """
 
+import os
 import torch
 import torch.nn as nn
 import numpy as np
@@ -82,14 +83,23 @@ warnings.filterwarnings('ignore')
 torch.manual_seed(42)
 np.random.seed(42)
 
-DATA = '/Users/suheng/Desktop/claudecode/pinns/ree_pinns/data/REE_samples_20260424_with_climate.csv'
-LIT   = '/Users/suheng/Desktop/claudecode/pinns/ree_pinns/data/REE_literature_20260424.csv'
-SAVE  = '/Users/suheng/Desktop/claudecode/pinns/ree_pinns/v15'
+_V15_DIR = os.path.dirname(os.path.abspath(__file__))
+_REE_ROOT = os.path.dirname(_V15_DIR)
+DATA = os.path.join(_REE_ROOT, "data", "REE_samples_20260424_with_climate.csv")
+LIT = os.path.join(_REE_ROOT, "data", "REE_literature_20260424.csv")
+SAVE = _V15_DIR
 
 Z_MAX = 33.0
 T_MEAN, T_STD = 290.62, 3.78
 P_MEAN, P_STD = 1604.84, 710.27
 R_MEAN, R_STD = 0.5210, 0.2310
+
+# Weights applied in PINFTrainer.step. phys and frac are multiplied by warmup.
+W_DATA = 50.0
+W_PHYS = 1.0
+W_FRAC = 0.5
+W_BOUND = 10.0
+WARMUP_EPOCHS = 2000.0
 
 # 母岩浓度归一化参数（用于新增的4个输入特征）
 CL_PAR_MEAN, CL_PAR_STD = 200.0, 150.0   # LREE母岩浓度均值/标准差
@@ -201,6 +211,22 @@ class PhysicalParams(nn.Module):
         return lambda_L, lambda_H
 
 
+def fractionation_penalty(lambda_L, lambda_H):
+    """Mean squared hinge on λ_L > λ_H. Zero when λ_H >= λ_L."""
+    violation = torch.relu(lambda_L - lambda_H)
+    return torch.mean(violation ** 2)
+
+
+def profile_boundary_concentrations(grp):
+    """C_atm from Depth_m < 1 (else the first two rows); C_parent from the last row."""
+    surf = grp[grp.Depth_m < 1.0]
+    CL_atm = float(surf.CL.mean()) if len(surf) > 0 else float(grp.CL.iloc[:2].mean())
+    CH_atm = float(surf.CH.mean()) if len(surf) > 0 else float(grp.CH.iloc[:2].mean())
+    CL_par = float(grp.CL.iloc[-1])
+    CH_par = float(grp.CH.iloc[-1])
+    return CL_atm, CH_atm, CL_par, CH_par
+
+
 # =====================================================================
 # 物理损失（稳态 A-D 方程）
 # =====================================================================
@@ -288,12 +314,12 @@ class PINFTrainer:
         }
 
     def step(self, epoch, n_phys=300):
-        # 分阶段：前2000步专注数据拟合，后逐步加入物理约束
-        warmup = min(1.0, epoch / 2000.0)
-        w_data  = 50.0
-        w_phys  = 1.0 * warmup
-        w_frac  = 0.5 * warmup
-        w_bound = 10.0
+        # 分阶段：前 WARMUP_EPOCHS 步专注数据拟合，后逐步加入物理约束
+        warmup = min(1.0, epoch / WARMUP_EPOCHS)
+        w_data = W_DATA
+        w_phys = W_PHYS * warmup
+        w_frac = W_FRAC * warmup
+        w_bound = W_BOUND
 
         self.opt.zero_grad()
 
@@ -330,8 +356,7 @@ class PINFTrainer:
             P_n = d['clim_full'][:, 1:2].to(self.device)
             R_n = d['clim_full'][:, 2:3].to(self.device)
             lL, lH = self.params.get_lambda(T_n, P_n, R_n)
-            violation = torch.relu(lL - lH)  # 惩罚 λ_L > λ_H（违反物理约束）
-            loss_frac = loss_frac + torch.mean(violation ** 2)
+            loss_frac = loss_frac + fractionation_penalty(lL, lH)
         loss_frac = loss_frac / len(self.profile_data)
 
         # (4) 边界损失（修复3: 添加 z=z_max 处母岩边界条件）
@@ -420,11 +445,7 @@ def main():
         CH   = torch.tensor(grp.CH.values, dtype=torch.float32).reshape(-1, 1)
         LH   = torch.tensor(grp.LH.values, dtype=torch.float32).reshape(-1, 1)
 
-        surf = grp[grp.Depth_m < 1.0]
-        CL_atm = float(surf.CL.mean()) if len(surf) > 0 else float(grp.CL.iloc[:2].mean())
-        CH_atm = float(surf.CH.mean()) if len(surf) > 0 else float(grp.CH.iloc[:2].mean())
-        CL_par = float(grp.CL.iloc[-1])
-        CH_par = float(grp.CH.iloc[-1])
+        CL_atm, CH_atm, CL_par, CH_par = profile_boundary_concentrations(grp)
 
         # 修复1: 计算归一化后的母岩和表层浓度特征
         CL_atm_norm = (CL_atm - CL_ATM_MEAN) / CL_ATM_STD
@@ -487,7 +508,7 @@ def main():
             bP = float(torch.tanh(params.bP).item() * 2)
             bR = float(torch.tanh(params.bR).item() * 2)
             DK = float(torch.exp(params.log_DK).item())
-            w  = min(1.0, i / 2000.0)
+            w = min(1.0, i / WARMUP_EPOCHS)
             print(f'Iter {i:>5}: L={loss:.2f}  Ld={ld:.2f}  '
                   f'Lp={lp:.4f}  Lf={lf:.4f}  Lb={lb:.2f}')
             print(f'       lambda0={l0:.4f}  DK={DK:.3f}  '
