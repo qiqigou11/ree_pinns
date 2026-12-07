@@ -1,0 +1,20 @@
+name: conventions
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  conventions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install pandas scipy matplotlib pytest
+      - name: Convention checks
+        run: python -m pytest ree_pinns/tests/test_conventions.py -q
